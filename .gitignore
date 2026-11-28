@@ -1,0 +1,4 @@
+/data.db
+/data.db.lock
+/bbolt-api
+/redis-bbolt-migrate
