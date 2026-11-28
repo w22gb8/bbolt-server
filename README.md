@@ -1,157 +1,159 @@
-# redis-bbolt
+# bbolt-server
 
-项目拆分为两个独立可执行程序，共用 `internal/store` 底层编码与 bbolt 存储逻辑（确保数据格式 100% 一致，不会漂移）：
+轻量、低内存占用的嵌入式 KV 存储服务，基于 Go 与 [bbolt](https://github.com/etcd-io/bbolt) 实现，提供类 Redis 的 **Hash** 与持久化 **FIFO 队列** HTTP JSON 接口，并附带 Redis ↔ bbolt 离线双向迁移工具。
 
-1. **`bbolt-api`**：轻量 HTTP KV 与持久化 FIFO 队列 API 服务（不链接 `go-redis`，仅依赖标准库与 bbolt）。所有业务接口统一使用 **`POST` + JSON Body**，所有响应（含 `400`/`401`/`404`/`405`/`413`/`500`）全部返回统一 JSON 格式。
-2. **`redis-bbolt-migrate`**：Redis Hash 与 bbolt 之间的严格完整双向导入导出工具。
+## 特性
+
+- **极低内存开销**：纯 Go 实现，常态堆内存（`RssAnon`）约 5–10 MiB，单文件落盘持久化；配合 `systemd` cgroup 可精确限制 `mmap` 页缓存上限。
+- **类 Redis Hash 语义**：自动维护 O(1) 字段计数；删除最后一个 Field 时自动清理空 Bucket，与 Redis Hash 行为一致。
+- **持久化 FIFO 队列**：基于 bbolt 自增序列严格保序，支持 `push` / `pop` / `peek` / `rpeek` / 按 `id` 删除（可组合实现 `peek` → 处理 → `delete` 的极简 ACK 消费）。
+- **可控写入延迟**：通过 `--batch-delay` 自由切换合并提交窗口（默认 `1ms`）或直写模式（`0`，零批等待延迟）。
+- **统一 POST JSON 协议**：所有响应（含 `404`/`405` 等错误）均返回 JSON，固定包含 `code` 与布尔值 `status`，仅在 `status: false` 时返回 `msg` 说明原因；读取类接口均支持 `"base64": true` 安全传输二进制值。
+- **安全边界保护**：内置名称长度校验、32 MiB 请求体上限，以及分页/批量读取双上限（最多 5000 条或约 4 MiB 原始数据，单条超限时保证至少返回 1 条）。
+- **原子化反向迁移**：`bbolt-to-redis` 先写入临时 Key 并校验 `HLEN`，再通过单条 Redis Lua 脚本实现多 Hash 全有或全无原子发布。
+
+---
 
 ## 目录结构
 
 ```text
-redis-bbolt/
-├── go.mod
-├── go.sum
-├── internal/store/            # 共用 bbolt 存储层（hash:<name>、queue:<name>、O(1) 计数）
-├── cmd/bbolt-api/             # 独立 HTTP API 服务（全 POST JSON + 队列，零 Redis 依赖）
-└── cmd/redis-bbolt-migrate/   # 独立双向迁移程序（redis-to-bbolt / bbolt-to-redis）
+.
+├── cmd/
+│   ├── bbolt-api/            # HTTP JSON API 服务
+│   └── redis-bbolt-migrate/  # Redis ↔ bbolt 离线双向迁移工具
+└── internal/
+    └── store/                # bbolt 存储封装（Hash / Queue / 计数元数据）
 ```
 
-## 设计原则
+---
 
-- **命名空间隔离**：
-  - Hash 存放在 `hash:<name>` Bucket 中，field/value 加前导零字节以无损区分空值；删除最后一个 field 时自动移除空 Bucket 及计数元数据（与 Redis Hash 语义一致）。
-  - FIFO 队列存放在 `queue:<name>` Bucket 中，使用 `b.NextSequence()` 的 8 字节大端序自增 ID 保证严格 FIFO 顺序。
-  - `meta:counts` 原子维护每个 Hash 和 Queue 的 O(1) 数量。
-- **保留目标库其他数据 & 目标 Hash 必须不存在**：
-  - `redis-to-bbolt`：写入前校验所有源 Redis Key 均为 `hash` 且目标 Bucket 均不存在；中途失败自动回滚本次新建的 Bucket（`kill -9`/断电残留需人工清理）。
-  - `bbolt-to-redis`：只读打开 `data.db`，先校验所有源 Bucket 存在且目标 Redis Key 均不存在；**先将所有 Hash 写入各自临时 Key 并全部通过 `HLEN` 核对，最后由单条 Redis Lua 脚本原子确认全部目标仍不存在且 `HLEN` 一致后一次性全部 `RENAME` 发布（全有或全无）**；任一步失败均清理所有临时 Key，不污染 Redis。
-- **统一 JSON 响应协议**：
-  - **所有响应（包括 `404`、`405`、`401`、`400`、`413`、`500`）全部返回 JSON**，不再出现纯文本响应。
-  - 所有 JSON 固定包含：
-    - `"code"`：HTTP 状态码（如 `200`、`400`、`401`、`404`、`405`、`413`、`500`）。
-    - `"status"`：布尔值（`true` 表示操作成功 / 记录存在；`false` 表示操作失败 / 记录不存在 / 队列为空）。
-    - `"msg"`：仅在 `"status": false` 时返回，用于说明出错原因或未命中详情（如 `"field not found"`、`"queue is empty"`、`"item not found"`、`"not found"` 等）；`"status": true` 时不返回 `"msg"`。
-  - `hash`（最大 `32763` 字节）、`field`（最大 `32767` 字节）、`queue`（最大 `32762` 字节）超长时提前返回 `400` JSON，不会触发 bbolt `500` 错误。
-  - `/v1/field/list`、`/v1/queue/batch_pop`、`/v1/queue/peek`、`/v1/queue/rpeek` 同时受 `limit`（最多 5000 条）与单次 **4 MiB** 原始字节上限双阈值限制（单条超过 4 MiB 时仍至少返回 1 条，防止分页或队列消费卡死）。
+## 快速开始
 
-当前迁移工具仅迁移 Redis **Hash 类型**（`HSET`），不会迁移 String/List/Set/ZSet、TTL 或 Redis 配置。
+### 1. 编译与测试
 
-## 构建与测试
-
-需要 Go 1.23 或更高版本：
+要求 Go 1.21+：
 
 ```bash
-go mod tidy
 go test -v ./...
-
-# 分别编译两个独立程序
 go build -o bbolt-api ./cmd/bbolt-api
 go build -o redis-bbolt-migrate ./cmd/redis-bbolt-migrate
 ```
 
-## 1. 启动 HTTP API（`bbolt-api`）
-
-### 鉴权模式（默认）
+### 2. 启动 API 服务
 
 ```bash
-API_TOKEN='change-this-token' ./bbolt-api --db ./data.db --listen 127.0.0.1:8080
-# 或
-./bbolt-api --db ./data.db --listen 127.0.0.1:8080 --token 'change-this-token'
-```
-
-请求必须携带 `Authorization: Bearer change-this-token`。`/healthz` 不校验 Token。
-
-### 无验证模式（`--no-auth`）
-
-仅建议监听 `127.0.0.1` 或受控内网时开启（会忽略环境变量 `API_TOKEN`，不能与 `--token` 同时传入）：
-
-```bash
+# 默认模式（1ms 批量合并提交，兼顾单连接延迟与并发写吞吐）
 ./bbolt-api --db ./data.db --listen 127.0.0.1:8080 --no-auth
-```
 
-### 写入合并等待参数（`--batch-delay`）
-
-控制单条写操作（`put` / `delete` / `queue/push` / `queue/pop` / `queue/delete`）在 `db.Batch` 中等待合并提交的最长时间：
-
-- 默认 `1ms`：兼顾低延迟与突发并发写合并。
-- 设为 `0`（推荐单客户端串行写 / 单消费者场景）：关闭等待，单条写入直接走 `db.Update` 立即落盘，无批处理等待延迟。
-
-```bash
-# 不等待直接写（单客户端写延迟最低）
+# 直写模式（不等待直接落盘，适合单客户端/单消费者低延迟写入）
 ./bbolt-api --db ./data.db --listen 127.0.0.1:8080 --no-auth --batch-delay 0
-
-# 自定义批合并窗口（如 2ms）
-./bbolt-api --db ./data.db --listen 127.0.0.1:8080 --no-auth --batch-delay 2ms
 ```
 
-### Hash API 列表（全部 `POST` + JSON）
+> 完整启动参数可通过 `./bbolt-api --help` 查看。
 
-> 说明：字段名传 `"field"` 或 `"key"` 均可（二选一）；`/v1/field/get` 与 `/v1/field/list` 支持可选参数 `"base64": true`（默认 `false` 返回原文，设为 `true` 时将 `"value"` 编码为标准 Base64 返回）。
+---
 
-| Method | Path | 请求 JSON Body | 正常响应（HTTP `200`） |
-|---|---|---|---|
-| POST | `/healthz` | 无需 Body（也兼容 `GET`） | `{"code":200,"status":true}` |
-| POST | `/v1/hash/exists` | `{"hash":"key"}` | 存在：`{"code":200,"status":true}`<br>不存在：`{"code":200,"status":false,"msg":"hash not found"}` |
-| POST | `/v1/hash/count` | `{"hash":"key"}` | `{"code":200,"status":true,"count":123}` |
-| POST | `/v1/field/exists` | `{"hash":"key","key":"u1"}` | 存在：`{"code":200,"status":true}`<br>不存在：`{"code":200,"status":false,"msg":"field not found"}` |
-| POST | `/v1/field/get` | `{"hash":"key","key":"u1","base64":false}` | 存在：`{"code":200,"status":true,"field":"u1","value":"v1"}`<br>不存在：`{"code":200,"status":false,"field":"u1","msg":"field not found"}` |
-| POST | `/v1/field/put` | `{"hash":"key","key":"u1","value":"v1"}` | `{"code":200,"status":true}` |
-| POST | `/v1/field/batch_put` | `{"hash":"key","items":[{"key":"u1","value":"v1"}]}`（最多 5000 条） | `{"code":200,"status":true,"count":1}` |
-| POST | `/v1/field/delete` | `{"hash":"key","key":"u1"}` | 已删：`{"code":200,"status":true}`<br>未命中：`{"code":200,"status":false,"msg":"field not found"}` |
-| POST | `/v1/field/list` | `{"hash":"key","prefix":"","limit":100,"cursor":"","base64":false}` | `{"code":200,"status":true,"items":[{"field":"u1","value":"v1"}],"next_cursor":""}` |
+## HTTP API 协议
 
-### Queue 持久化 FIFO 队列 API 列表（全部 `POST` + JSON）
+除 `GET /healthz` 兼容外，所有接口统一使用 `POST` + `application/json`。
 
-> 说明：`/v1/queue/pop`、`/v1/queue/batch_pop`、`/v1/queue/peek`、`/v1/queue/rpeek` 同样支持可选参数 `"base64": true`。队列为空时返回 `200` 且 `"status": false`、`"msg": "queue is empty"`。
+### 响应约定
 
-| Method | Path | 请求 JSON Body | 正常响应（HTTP `200`） |
-|---|---|---|---|
-| POST | `/v1/queue/push` | `{"queue":"jobs","value":"task1"}` | `{"code":200,"status":true,"id":1}` |
-| POST | `/v1/queue/batch_push` | `{"queue":"jobs","items":["t1","t2"]}`（最多 5000 条） | `{"code":200,"status":true,"count":2,"first_id":1,"last_id":2}` |
-| POST | `/v1/queue/pop` | `{"queue":"jobs","base64":false}` | 有数据：`{"code":200,"status":true,"id":1,"value":"task1"}`<br>空队列：`{"code":200,"status":false,"msg":"queue is empty"}` |
-| POST | `/v1/queue/batch_pop` | `{"queue":"jobs","limit":10,"base64":false}` | 有数据：`{"code":200,"status":true,"count":2,"items":[{"id":1,"value":"t1"}]}`<br>空队列：`{"code":200,"status":false,"count":0,"items":[],"msg":"queue is empty"}` |
-| POST | `/v1/queue/peek` | `{"queue":"jobs","limit":10,"base64":false}` | 同上，仅从队头查看（最旧优先），不删除 |
-| POST | `/v1/queue/rpeek` | `{"queue":"jobs","limit":10,"base64":false}` | 同上，仅从队尾反向查看（最新 / 最大 ID 优先），不删除 |
-| POST | `/v1/queue/delete` | `{"queue":"jobs","id":1}` | 已删：`{"code":200,"status":true,"id":1}`<br>未命中：`{"code":200,"status":false,"id":1,"msg":"item not found"}` |
-| POST | `/v1/queue/batch_delete` | `{"queue":"jobs","ids":[1,2,3]}`（最多 5000 个） | 已删：`{"code":200,"status":true,"count":2}`<br>均未命中：`{"code":200,"status":false,"count":0,"msg":"no items found"}` |
-| POST | `/v1/queue/len` | `{"queue":"jobs"}` | `{"code":200,"status":true,"count":42}` |
-| POST | `/v1/queue/clear` | `{"queue":"jobs"}` | `{"code":200,"status":true}` |
+- **成功 / 存在 / 有数据**（不含 `msg`）：
+  ```json
+  {"code": 200, "status": true, "...": "..."}
+  ```
+- **未命中 / 空队列 / 失败**（必含 `msg`）：
+  ```json
+  {"code": 200, "status": false, "msg": "field not found"}
+  ```
+  ```json
+  {"code": 400, "status": false, "msg": "..."}
+  ```
 
-### 错误响应格式（所有非 200 状态码均为 JSON）
+### 基础接口
 
-```json
-{"code":400,"status":false,"msg":"hash must be a non-empty string"}
-{"code":401,"status":false,"msg":"unauthorized"}
-{"code":404,"status":false,"msg":"not found"}
-{"code":405,"status":false,"msg":"method not allowed"}
-{"code":413,"status":false,"msg":"request body too large"}
-{"code":500,"status":false,"msg":"internal server error"}
-```
+| 路径 | 请求 Body | 说明 |
+|---|---|---|
+| `POST /healthz` | 无（兼容 `GET`） | 健康检查 |
 
-## 2. 双向迁移工具（`redis-bbolt-migrate`）
+### Hash 接口
 
-### Redis Hash 导出到 bbolt
+| 路径 | 请求 Body | 说明 |
+|---|---|---|
+| `POST /v1/hash/exists` | `{"hash":"k"}` | 判断 Hash 是否存在 |
+| `POST /v1/hash/count` | `{"hash":"k"}` | 获取 Hash 字段数（O(1)） |
+| `POST /v1/field/exists` | `{"hash":"k","key":"f1"}` | 判断 Field 是否存在 |
+| `POST /v1/field/get` | `{"hash":"k","key":"f1","base64":false}` | 读取单个 Field，可选 Base64 输出 |
+| `POST /v1/field/put` | `{"hash":"k","key":"f1","value":"v1"}` | 写入或更新单个 Field |
+| `POST /v1/field/batch_put` | `{"hash":"k","items":[{"key":"f1","value":"v1"}]}` | 单事务批量写入 |
+| `POST /v1/field/delete` | `{"hash":"k","key":"f1"}` | 删除 Field（最后一个删除后自动清理空 Hash） |
+| `POST /v1/field/list` | `{"hash":"k","prefix":"","limit":100,"cursor":"","base64":false}` | 前缀游标分页查询（受 5000 条 / ~4 MiB 双上限约束） |
+
+### Queue 接口（FIFO：队尾入队，队头出队）
+
+| 路径 | 请求 Body | 说明 |
+|---|---|---|
+| `POST /v1/queue/push` | `{"queue":"jobs","value":"task1"}` | 队尾入队，返回自增 `id` |
+| `POST /v1/queue/batch_push` | `{"queue":"jobs","items":["t1","t2"]}` | 单事务批量队尾入队 |
+| `POST /v1/queue/pop` | `{"queue":"jobs","base64":false}` | 队头出队并删除 |
+| `POST /v1/queue/batch_pop` | `{"queue":"jobs","limit":10,"base64":false}` | 单事务批量队头出队 |
+| `POST /v1/queue/peek` | `{"queue":"jobs","limit":10,"base64":false}` | 从队头查看（最旧优先），不删除 |
+| `POST /v1/queue/rpeek` | `{"queue":"jobs","limit":10,"base64":false}` | 从队尾反向查看（最新优先），不删除 |
+| `POST /v1/queue/delete` | `{"queue":"jobs","id":1}` | 按指定 `id` 删除（配合 `peek` 实现消费确认） |
+| `POST /v1/queue/batch_delete` | `{"queue":"jobs","ids":[1,2]}` | 单事务按 `id` 批量删除 |
+| `POST /v1/queue/len` | `{"queue":"jobs"}` | 获取队列长度（O(1)） |
+| `POST /v1/queue/clear` | `{"queue":"jobs"}` | 清空整个队列并重置序号 |
+
+> **说明**：`pop` / `delete` 将队列弹空后不会删除底层 Bucket，以确保自增 `id` 持续递增不回退；仅 `clear` 会彻底移除队列 Bucket。
+
+---
+
+## 数据迁移
+
+迁移工具为离线运行（执行前请先停止 `bbolt-api` 释放文件锁）：
 
 ```bash
-./redis-bbolt-migrate redis-to-bbolt \
-  --redis 'redis://127.0.0.1:6379/0' \
-  --db ./data.db \
-  --keys key,user \
-  --batch 1000
+# 查看 Redis ↔ bbolt 迁移子命令与参数说明
+./redis-bbolt-migrate --help
 ```
 
-### bbolt 导入到 Redis（多 Hash 原子全有或全无发布）
+- **Redis → bbolt**：通过 `HSCAN` 分批导入 Hash 数据并建立计数元数据；目标 Hash 已存在时拒绝覆盖以防误写。
+- **bbolt → Redis**：先写入临时 Key 并核对 `HLEN`，最后通过 Redis Lua 脚本原子确认并一次性 `RENAME`，失败时自动清理临时 Key。
+
+---
+
+## 生产部署与内存控制
+
+bbolt 通过 `mmap` 映射数据库文件，操作系统会尽可能将访问过的数据页保留在页缓存（`RssFile`）中。在内存受限的机器上，推荐使用 **systemd (cgroup v2)** 控制页缓存水位：
+
+```ini
+# /etc/systemd/system/bbolt.service
+[Unit]
+Description=bbolt HTTP API service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/path/to/bbolt-api --db /path/to/data.db --listen 127.0.0.1:8080 --no-auth --batch-delay 0
+Restart=on-failure
+RestartSec=2s
+MemoryHigh=32M
+
+[Install]
+WantedBy=multi-user.target
+```
+
+- `MemoryHigh`：软上限，超限时内核优先回收干净的 `mmap` 冷页，**不会触发 OOM 杀进程**。
+
+### 压缩数据库文件
+
+大规模乱序导入或高频增删后，可在停服后使用官方 `bbolt` CLI 进行离线压缩，以降低磁盘体积与 `mmap` 缓存上限：
 
 ```bash
-./redis-bbolt-migrate bbolt-to-redis \
-  --redis 'redis://127.0.0.1:6379/0' \
-  --db ./data.db \
-  --keys key,user \
-  --batch 1000
+systemctl stop bbolt.service
+go run go.etcd.io/bbolt/cmd/bbolt@v1.4.3 compact -o data.compact.db data.db
+go run go.etcd.io/bbolt/cmd/bbolt@v1.4.3 check data.compact.db
+mv data.compact.db data.db
+systemctl start bbolt.service
 ```
-
-## 3. 运维注意事项
-
-1. 两种迁移命令都不要与持有同一 `data.db` 的 `bbolt-api` 同时运行；bbolt 只读模式也不能绕过写服务持有的文件锁。迁移完成后再启动 HTTP 服务。
-2. 如需重新导入同名 Hash，请先在目标库中明确删除对应旧 Hash（避免程序误覆盖线上数据）。
-3. 若启用 `--no-auth`，请勿直接暴露在公网监听地址上。
